@@ -2,7 +2,7 @@
 
 A fair chore rota for a household or a flat, with optional pocket money.
 
-**[Try the live demo](https://codemastervy.github.io/chores/)**. Nothing to sign up for; anything you enter stays in your browser.
+**[Open the app](https://codemastervy.github.io/chores/)**. It\'s the full app, not a demo: nothing to sign up for, and everything you enter is saved in your browser on your device.
 
 <p>
   <img src="docs/screenshots/laptop.png" alt="chores on a laptop" width="49%">
@@ -16,6 +16,10 @@ A fair chore rota for a household or a flat, with optional pocket money.
 - **Week:** the next seven days with who's expected to do what, and who's done how much over the last 30 days (by chores and rough time).
 - **Pocket money (optional):** set an amount per chore, see what each person has earned, and mark it paid.
 - Works on phones and laptops, light and dark mode. Everything is stored in your browser; back up and restore as a file.
+
+## Sync across devices (optional, not switched on)
+
+A Cloudflare Worker with passkey sign-in and a D1 database is ready in `worker/`, and the app side is in `src/cloud/`. It stays off until you deploy the Worker and set one repo variable. See [docs/CLOUD.md](docs/CLOUD.md).
 
 ## Run it
 
