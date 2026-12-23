@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { addDays, assignDay, dueDate, effort, owed, status, week, whoseTurn, type Chore, type Done, type Person } from '../src/lib/chores';
+import { addDays, assignDay, dueDate, effort, owed, status, streak, week, whoseTurn, type Chore, type Done, type Person } from '../src/lib/chores';
+import { validate } from '../src/lib/store';
 
 const T = '2026-12-04';
 const people: Person[] = [
@@ -77,5 +78,71 @@ describe('pocket money and fairness', () => {
       ['b', 0, 0],
       ['c', 0, 0],
     ]);
+  });
+});
+
+describe('people coming and going', () => {
+  const log = Array.from({ length: 10 }, (_, i) => did('bins', i % 2 ? 'b' : 'a', addDays('2026-11-01', i)));
+  it("doesn't make a newcomer catch up on turns from before their time", () => {
+    const withNew = [people[0]!, people[1]!, { id: 'n', name: 'Nia', joined: '2026-11-20' }];
+    expect(whoseTurn(chore(), withNew, log, T)?.id).toBe('n'); // never done it, so first...
+    expect(whoseTurn(chore(), withNew, [...log, did('bins', 'n', '2026-11-21')], T)?.id).toBe('a'); // ...but only once
+  });
+  it('skips someone who is away, without a backlog when they return', () => {
+    const away = [people[0]!, { ...people[1]!, awayUntil: '2026-12-10' }];
+    const one = [did('bins', 'a', '2026-12-01'), did('bins', 'a', '2026-12-05')];
+    expect(whoseTurn(chore(), away, one, '2026-12-09')?.id).toBe('a');
+    expect(whoseTurn(chore(), away, one, '2026-12-11')?.id).toBe('b');
+    expect(whoseTurn(chore(), away, [...one, did('bins', 'b', '2026-12-12')], '2026-12-13')?.id).toBe('a');
+  });
+  it('says nobody when everyone is away', () => {
+    expect(assignDay([chore()], [{ ...people[0]!, awayUntil: T }], [], T).get('bins')).toBeNull();
+  });
+  it('starts turns afresh when a chore is shared differently', () => {
+    const c = chore({ people: ['a', 'c'], since: '2026-11-20' });
+    expect(whoseTurn(c, people, [...log, did('bins', 'c', '2026-11-22')], T)?.id).toBe('a');
+  });
+});
+
+describe('set days and skipping', () => {
+  const bins = chore({ days: [2, 5], created: '2026-12-01' }); // Tuesday and Friday; 1 Dec 2026 is a Tuesday
+  it('falls due on the next set day', () => {
+    expect(dueDate(bins, [])).toBe('2026-12-01');
+    expect(dueDate(bins, [did('bins', 'a', '2026-12-01')])).toBe('2026-12-04');
+    expect(dueDate(bins, [did('bins', 'a', '2026-12-04')])).toBe('2026-12-08');
+    expect(dueDate(bins, [did('bins', 'a', '2026-12-05')])).toBe('2026-12-08'); // a day late: still bin day on Tuesday
+  });
+  it('"not needed" moves it on without giving anyone a turn', () => {
+    const c = chore({ skipped: T });
+    expect(dueDate(c, [did('bins', 'a', '2026-11-27')])).toBe(addDays(T, 7));
+    expect(dueDate(c, [did('bins', 'a', '2026-12-06')])).toBe('2026-12-13'); // a newer turn wins
+  });
+  it('shows in the week even when nobody is free to do it', () => {
+    const w = week([chore({ everyDays: 1, created: T })], [{ ...people[0]!, awayUntil: '2026-12-31' }], [], T);
+    expect(w.map((d) => d.items.length)).toEqual([1, 1, 1, 1, 1, 1, 1]);
+  });
+});
+
+describe('streaks', () => {
+  it('counts days in a row, and today is allowed to be still to come', () => {
+    const log = [did('bins', 'a', T), did('bins', 'a', addDays(T, -1)), did('bins', 'a', addDays(T, -3)), did('bins', 'b', addDays(T, -1))];
+    expect(streak('a', log, T)).toBe(2);
+    expect(streak('b', log, T)).toBe(1);
+    expect(streak('c', log, T)).toBe(0);
+  });
+});
+
+describe('backups', () => {
+  const good = { people, chores: [chore()], log: [did('bins', 'a', T)] };
+  it('fills in what an older backup lacks', () => {
+    expect(validate(good)).toMatchObject({ version: 1, payouts: [], chores: [{ id: 'bins', everyDays: 7 }] });
+  });
+  it('refuses what it cannot use and repairs the rest', () => {
+    expect(() => validate({ people: [] })).toThrow("isn't a Chores backup");
+    expect(() => validate({ ...good, people: [{ id: 1 }] })).toThrow('damaged');
+    expect(() => validate({ ...good, chores: [{ ...chore(), created: 'soon' }] })).toThrow('damaged');
+    const d = validate({ ...good, chores: [{ ...chore(), everyDays: 0, days: [9, 'x', 2] }], log: [null, { id: 'x' }, did('bins', 'a', T)] });
+    expect(d.chores[0]).toMatchObject({ everyDays: 7, days: [2] }); // everyDays 0 would never move on
+    expect(d.log).toHaveLength(1);
   });
 });

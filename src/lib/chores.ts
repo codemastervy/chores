@@ -7,6 +7,10 @@
 export interface Person {
   id: string;
   name: string;
+  /** Day they were added. Turns are counted from here, so a newcomer doesn't get every job until they catch up. */
+  joined?: string;
+  /** Last day away: skipped in the rotation until then, and not made to catch up afterwards. */
+  awayUntil?: string;
 }
 
 export interface Chore {
@@ -20,6 +24,12 @@ export interface Chore {
   /** Rough effort, for fairness stats: minutes. */
   minutes: number;
   created: string;
+  /** Set weekdays (0 = Sunday) instead of every N days, for things like bin day. */
+  days?: number[];
+  /** Day the list of people last changed; turns are counted from here. */
+  since?: string;
+  /** "Not needed" on this day: counts as done for the schedule, but nobody gets a turn or pay. */
+  skipped?: string;
 }
 
 export interface Done {
@@ -49,26 +59,38 @@ export const between = (a: string, b: string) => Math.round((parse(b).getTime() 
 
 export const lastDone = (c: Chore, log: Done[]) => log.filter((d) => d.choreId === c.id).reduce<string | null>((m, d) => (m && m >= d.date ? m : d.date), null);
 
-/** When it's next due: N days after it was last done, or the day it was added. */
+/** When it's next due: N days (or the next set weekday) after it was last done or skipped, or from the day it was added. */
 export const dueDate = (c: Chore, log: Done[]) => {
-  const last = lastDone(c, log);
+  const done = lastDone(c, log);
+  const last = c.skipped && (!done || c.skipped > done) ? c.skipped : done;
+  if (c.days?.length) {
+    let d = last ? addDays(last, 1) : c.created;
+    while (!c.days.includes(parse(d).getDay())) d = addDays(d, 1);
+    return d;
+  }
   return last ? addDays(last, c.everyDays) : c.created;
 };
 
-/** Whose turn: fewest times done (of this chore), then longest since they last did it, then list order. */
-export function whoseTurn(c: Chore, people: Person[], log: Done[]): Person | null {
-  const pool = people.filter((p) => !c.people.length || c.people.includes(p.id));
-  if (!pool.length) return null;
+export const isAway = (p: Person, on: string) => !!p.awayUntil && p.awayUntil >= on;
+
+/**
+ * People who can take a chore on a day, with how many turns each has had. Turns only count from when the
+ * group last changed (someone joined, came back, or the chore was shared differently), so nobody new has
+ * to "catch up" on turns from before their time.
+ */
+function turns(c: Chore, people: Person[], log: Done[], on: string) {
+  const pool = people.filter((p) => (!c.people.length || c.people.includes(p.id)) && !isAway(p, on));
+  const from = pool.reduce((m, p) => [m, p.joined ?? '', p.awayUntil ? addDays(p.awayUntil, 1) : ''].sort().at(-1)!, c.since ?? '');
   const mine = log.filter((d) => d.choreId === c.id);
-  const stat = (p: Person) => {
-    const done = mine.filter((d) => d.personId === p.id);
-    return { n: done.length, last: done.reduce((m, d) => (d.date > m ? d.date : m), '') };
-  };
-  return [...pool].sort((a, b) => {
-    const x = stat(a);
-    const y = stat(b);
-    return x.n - y.n || x.last.localeCompare(y.last) || pool.indexOf(a) - pool.indexOf(b);
-  })[0]!;
+  const n = new Map(pool.map((p) => [p.id, mine.filter((d) => d.personId === p.id && d.date >= from).length]));
+  const last = new Map(pool.map((p) => [p.id, mine.reduce((m, d) => (d.personId === p.id && d.date > m ? d.date : m), '')]));
+  return { pool, n: (p: Person) => n.get(p.id)!, last: (p: Person) => last.get(p.id)! };
+}
+
+/** Whose turn: fewest times done (of this chore), then longest since they last did it, then list order. */
+export function whoseTurn(c: Chore, people: Person[], log: Done[], on = key(new Date())): Person | null {
+  const { pool, n, last } = turns(c, people, log, on);
+  return [...pool].sort((a, b) => n(a) - n(b) || last(a).localeCompare(last(b)) || pool.indexOf(a) - pool.indexOf(b))[0] ?? null;
 }
 
 /**
@@ -76,23 +98,20 @@ export function whoseTurn(c: Chore, people: Person[], log: Done[]): Person | nul
  * chore can take it, and of those it goes to whoever has the fewest chores that day (then the usual order).
  * Chores shared by fewer people are placed first, since they have less room to move.
  */
-export function assignDay(due: Chore[], people: Person[], log: Done[]): Map<string, Person | null> {
+export function assignDay(due: Chore[], people: Person[], log: Done[], on = key(new Date())): Map<string, Person | null> {
   const load = new Map<string, number>();
   const out = new Map<string, Person | null>();
-  const pool = (c: Chore) => people.filter((p) => !c.people.length || c.people.includes(p.id));
-  for (const c of [...due].sort((a, b) => pool(a).length - pool(b).length)) {
-    const ps = pool(c);
-    if (!ps.length) {
+  const all = due.map((c) => ({ c, ...turns(c, people, log, on) })).sort((a, b) => a.pool.length - b.pool.length);
+  for (const { c, pool, n } of all) {
+    if (!pool.length) {
       out.set(c.id, null);
       continue;
     }
-    const mine = log.filter((d) => d.choreId === c.id);
-    const n = (p: Person) => mine.filter((d) => d.personId === p.id).length;
-    const min = Math.min(...ps.map(n));
-    const fair = whoseTurn(c, people, log)!;
-    const pick = ps
+    const min = Math.min(...pool.map(n));
+    const fair = whoseTurn(c, people, log, on)!;
+    const pick = pool
       .filter((p) => n(p) <= min + 1)
-      .sort((a, b) => (load.get(a.id) ?? 0) - (load.get(b.id) ?? 0) || (a.id === fair.id ? -1 : b.id === fair.id ? 1 : 0) || n(a) - n(b) || ps.indexOf(a) - ps.indexOf(b))[0]!;
+      .sort((a, b) => (load.get(a.id) ?? 0) - (load.get(b.id) ?? 0) || (a.id === fair.id ? -1 : b.id === fair.id ? 1 : 0) || n(a) - n(b) || pool.indexOf(a) - pool.indexOf(b))[0]!;
     out.set(c.id, pick);
     load.set(pick.id, (load.get(pick.id) ?? 0) + 1);
   }
@@ -114,6 +133,15 @@ export function owed(people: Person[], log: Done[], payouts: Payout[]): Record<s
   return o;
 }
 
+/** Days in a row, ending today or yesterday, on which someone did at least one chore. */
+export function streak(personId: string, log: Done[], today: string) {
+  const days = new Set(log.filter((d) => d.personId === personId).map((d) => d.date));
+  let d = days.has(today) ? today : addDays(today, -1);
+  let n = 0;
+  for (; days.has(d); d = addDays(d, -1)) n++;
+  return n;
+}
+
 /** Chores done and minutes of effort per person since a date, for the fairness chart. */
 export function effort(people: Person[], chores: Chore[], log: Done[], since: string) {
   const mins = new Map(chores.map((c) => [c.id, c.minutes]));
@@ -131,11 +159,11 @@ export function week(chores: Chore[], people: Person[], log: Done[], today: stri
     const d = days[i]!.date;
     // overdue chores show on today only
     const due = chores.filter((c) => dueDate(c, sim) <= d && (i === 0 || dueDate(c, sim) >= d));
-    const who = assignDay(due, people, sim);
+    const who = assignDay(due, people, sim, d);
     for (const c of due) {
       const person = who.get(c.id) ?? null;
       days[i]!.items.push({ chore: c, person });
-      if (person) sim.push({ id: `sim-${c.id}-${d}`, choreId: c.id, personId: person.id, date: d, pay: 0 });
+      sim.push({ id: `sim-${c.id}-${d}`, choreId: c.id, personId: person?.id ?? '', date: d, pay: 0 });
     }
   }
   return days;

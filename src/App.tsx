@@ -5,31 +5,18 @@ import {
   effort,
   key,
   owed,
+  isAway,
   parse,
   status,
+  streak,
   week,
   whoseTurn,
   type Chore,
   type Done,
-  type Payout,
   type Person,
 } from "./lib/chores";
+import { useData, validate, type Data } from "./lib/store";
 
-interface Data {
-  version: 1;
-  people: Person[];
-  chores: Chore[];
-  log: Done[];
-  payouts: Payout[];
-}
-const KEY = "chores.v1";
-const empty: Data = {
-  version: 1,
-  people: [],
-  chores: [],
-  log: [],
-  payouts: [],
-};
 const btn = "h-11 rounded-lg px-4 font-medium";
 const primary = `${btn} bg-accent text-paper font-semibold`;
 const ghost = `${btn} border border-line hover:border-accent`;
@@ -52,36 +39,31 @@ const EVERY: [number, string][] = [
 const everyText = (n: number) =>
   EVERY.find(([d]) => d === n)?.[1] ?? `Every ${n} days`;
 
-function validate(x: unknown): Data {
-  const d = x as Data;
-  if (
-    !d ||
-    !Array.isArray(d.people) ||
-    !Array.isArray(d.chores) ||
-    !Array.isArray(d.log)
-  )
-    throw new Error("That file isn't a Chores backup.");
-  return { ...empty, ...d };
-}
-function useData() {
-  const [data, setData] = useState<Data>(() => {
-    try {
-      return validate(JSON.parse(localStorage.getItem(KEY) ?? "null"));
-    } catch {
-      return empty;
-    }
-  });
-  useEffect(() => {
-    localStorage.setItem(KEY, JSON.stringify(data));
-  }, [data]);
-  return [data, setData] as const;
-}
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const choreText = (c: Chore) =>
+  c.days?.length
+    ? `Every ${[1, 2, 3, 4, 5, 6, 0]
+        .filter((d) => c.days!.includes(d))
+        .map((d) => DAYS[d])
+        .join(", ")}`
+    : everyText(c.everyDays);
+/** "12.50" or "$5" in cents; null if it isn't an amount. */
+const cents = (s: string) => {
+  const t = s.replace(/[$,\s]/g, "");
+  return /^\d+(\.\d{0,2})?$|^\.\d{1,2}$/.test(t) ? Math.round(Number(t) * 100) : null;
+};
+
 type SetData = ReturnType<typeof useData>[1];
 function useToday() {
   const [t, setT] = useState(() => key(new Date()));
   useEffect(() => {
-    const id = setInterval(() => setT(key(new Date())), 60_000);
-    return () => clearInterval(id);
+    const tick = () => setT(key(new Date()));
+    const id = setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, []);
   return t;
 }
@@ -98,13 +80,14 @@ export function App() {
     <div className="mx-auto max-w-5xl px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-28 sm:px-6 sm:pb-16">
       <header className="flex items-center justify-between gap-3 py-4">
         <h1 className="text-3xl font-bold tracking-tight">Chores</h1>
-        <nav className="fixed inset-x-0 bottom-0 z-10 flex justify-around border-t border-line bg-card pb-[env(safe-area-inset-bottom)] sm:static sm:gap-1 sm:border-0 sm:bg-transparent sm:pb-0">
+        <nav className="fixed inset-x-0 bottom-0 z-10 flex justify-around border-t border-line bg-card pb-[env(safe-area-inset-bottom)] print:hidden sm:static sm:gap-1 sm:border-0 sm:bg-transparent sm:pb-0">
           {(["today", "week", "money", "setup"] as Tab[])
             .filter((t) => t !== "money" || paying)
             .map((t) => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
+                aria-current={tab === t ? "page" : undefined}
                 className={`h-14 flex-1 px-3 text-sm font-medium capitalize sm:h-10 sm:flex-none sm:rounded-lg ${tab === t ? "text-accent sm:bg-accent-soft" : "text-muted hover:text-ink"}`}
               >
                 {t}
@@ -146,14 +129,14 @@ function Today({
   const dueNow = data.chores.filter(
     (c) => status(c, data.log, today).days <= 0,
   );
-  const assigned = assignDay(dueNow, data.people, data.log);
+  const assigned = assignDay(dueNow, data.people, data.log, today);
   const rows = data.chores
     .map((c) => ({
       c,
       s: status(c, data.log, today),
       who: assigned.has(c.id)
         ? assigned.get(c.id)!
-        : whoseTurn(c, data.people, data.log),
+        : whoseTurn(c, data.people, data.log, today),
     }))
     .sort((a, b) => a.s.days - b.s.days || a.c.name.localeCompare(b.c.name));
   const now = rows.filter((r) => r.s.days <= 0);
@@ -190,11 +173,11 @@ function Today({
           {c.pay > 0 && ` · ${money(c.pay)}`}
         </span>
       </span>
-      <span className="flex gap-2">
+      <span className="flex flex-wrap gap-2">
         {who && (
           <button
             onClick={() => mark(c, who.id)}
-            className="h-10 rounded-lg bg-accent px-3 text-sm font-semibold text-paper"
+            className="h-11 rounded-lg bg-accent px-3 text-sm font-semibold whitespace-nowrap text-paper"
           >
             {who.name} did it
           </button>
@@ -202,7 +185,7 @@ function Today({
         <select
           value=""
           onChange={(e) => e.target.value && mark(c, e.target.value)}
-          className="h-10 rounded-lg border border-line bg-card px-2 text-sm"
+          className="h-11 rounded-lg border border-line bg-card px-2 text-sm"
           aria-label={`Someone else did ${c.name}`}
         >
           <option value="">Someone else…</option>
@@ -214,6 +197,20 @@ function Today({
               </option>
             ))}
         </select>
+        <button
+          onClick={() =>
+            setData((x) => ({
+              ...x,
+              chores: x.chores.map((y) =>
+                y.id === c.id ? { ...y, skipped: today } : y,
+              ),
+            }))
+          }
+          aria-label={`${c.name} isn't needed this time`}
+          className="h-11 rounded-lg px-2 text-sm whitespace-nowrap text-muted hover:text-ink"
+        >
+          Not needed
+        </button>
       </span>
     </li>
   );
@@ -246,12 +243,19 @@ function Today({
           {data.people.map((p) => {
             const mine = now.filter((r) => r.who?.id === p.id);
             const did = doneToday.filter((d) => d.personId === p.id);
+            const run = streak(p.id, data.log, today);
             return (
               <section key={p.id} className="rounded-xl border border-line p-4">
                 <h2 className="mb-2 flex items-baseline justify-between font-semibold">
                   {p.name}
                   <span className="text-sm font-normal text-muted">
-                    {did.length ? `${did.length} done today` : ""}
+                    {[
+                      isAway(p, today) && "Away",
+                      did.length > 0 && `${did.length} done today`,
+                      run > 2 && `${run} days in a row`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </span>
                 </h2>
                 {mine.length ? (
@@ -268,6 +272,18 @@ function Today({
               </section>
             );
           })}
+          {now.some((r) => !r.who) && (
+            <section className="rounded-xl border border-line p-4">
+              <h2 className="mb-2 font-semibold">Anyone</h2>
+              <ul className="space-y-2">
+                {now
+                  .filter((r) => !r.who)
+                  .map((r) => (
+                    <Row key={r.c.id} {...r} />
+                  ))}
+              </ul>
+            </section>
+          )}
         </div>
       )}
       {doneToday.length > 0 && (
@@ -345,7 +361,12 @@ function Week({ data, today }: { data: Data; today: string }) {
   const maxMin = Math.max(1, ...fair.map((f) => f.minutes));
   return (
     <div className="space-y-6">
-      <ol className="grid gap-2 sm:grid-cols-7">
+      <div className="flex justify-end print:hidden">
+        <button onClick={() => print()} className={ghost}>
+          Print for the fridge
+        </button>
+      </div>
+      <ol className="grid gap-2 sm:grid-cols-7 print:grid-cols-7">
         {days.map((d) => (
           <li
             key={d.date}
@@ -377,7 +398,7 @@ function Week({ data, today }: { data: Data; today: string }) {
           </li>
         ))}
       </ol>
-      <section className="rounded-xl border border-line bg-card p-5">
+      <section className="rounded-xl border border-line bg-card p-5 print:hidden">
         <h2 className="font-semibold">Who's done what (last 30 days)</h2>
         <ul className="mt-3 space-y-3">
           {fair.map((f) => (
@@ -416,6 +437,18 @@ function Money({
 }) {
   const o = owed(data.people, data.log, data.payouts);
   const history = [...data.payouts].reverse().slice(0, 20);
+  // Someone who's been removed but is still owed money.
+  const left = Object.entries(o).filter(
+    ([id, v]) => v > 0 && !data.people.some((p) => p.id === id),
+  );
+  const payout = (personId: string, amount: number) =>
+    setData((x) => ({
+      ...x,
+      payouts: [
+        ...x.payouts,
+        { id: crypto.randomUUID(), personId, amount, date: today },
+      ],
+    }));
   return (
     <div className="space-y-6">
       <ul className="grid gap-3 sm:grid-cols-3">
@@ -424,28 +457,19 @@ function Money({
             <p className="font-medium">{p.name}</p>
             <p className="text-3xl font-semibold">{money(o[p.id] ?? 0)}</p>
             <p className="text-sm text-muted">earned and not paid yet</p>
-            {(o[p.id] ?? 0) > 0 && (
-              <button
-                onClick={() =>
-                  confirm(`Paid ${p.name} ${money(o[p.id]!)}?`) &&
-                  setData((x) => ({
-                    ...x,
-                    payouts: [
-                      ...x.payouts,
-                      {
-                        id: crypto.randomUUID(),
-                        personId: p.id,
-                        amount: o[p.id]!,
-                        date: today,
-                      },
-                    ],
-                  }))
-                }
-                className={`${ghost} mt-3`}
-              >
-                Mark paid
-              </button>
-            )}
+            <PayOut
+              name={p.name}
+              owed={o[p.id] ?? 0}
+              onPay={(amount) => payout(p.id, amount)}
+            />
+          </li>
+        ))}
+        {left.map(([id, v]) => (
+          <li key={id} className="rounded-xl border border-line bg-card p-4">
+            <p className="font-medium">Someone who's been removed</p>
+            <p className="text-3xl font-semibold">{money(v)}</p>
+            <p className="text-sm text-muted">earned and not paid yet</p>
+            <PayOut name="them" owed={v} onPay={(amount) => payout(id, amount)} />
           </li>
         ))}
       </ul>
@@ -462,10 +486,13 @@ function Money({
                     day: "numeric",
                     month: "short",
                   })}
-                  : {data.people.find((x) => x.id === p.personId)?.name}
+                  :{" "}
+                  {data.people.find((x) => x.id === p.personId)?.name ??
+                    "someone removed"}
+                  {p.amount < 0 && " (bonus)"}
                 </span>
                 <span className="flex gap-3">
-                  {money(p.amount)}
+                  {money(Math.abs(p.amount))}
                   <button
                     onClick={() =>
                       setData((x) => ({
@@ -484,6 +511,60 @@ function Money({
         </section>
       )}
     </div>
+  );
+}
+
+/** Hand over all or part of what's owed, or add a bonus. */
+function PayOut({
+  name,
+  owed,
+  onPay,
+}: {
+  name: string;
+  owed: number;
+  onPay: (cents: number) => void;
+}) {
+  const [text, setText] = useState("");
+  const amount = text ? cents(text) : owed;
+  return (
+    <form
+      onSubmit={(e) => e.preventDefault()}
+      className="mt-3 flex flex-wrap items-center gap-2"
+    >
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        inputMode="decimal"
+        placeholder={owed > 0 ? (owed / 100).toFixed(2) : "0.00"}
+        aria-label={`Amount for ${name}`}
+        className="h-11 w-24 rounded-lg border border-line bg-paper px-3"
+      />
+      <button
+        type="button"
+        disabled={!amount || amount > owed}
+        onClick={() => {
+          if (!amount || !confirm(`Paid ${name} ${money(amount)}?`)) return;
+          onPay(amount);
+          setText("");
+        }}
+        className={`${ghost} disabled:opacity-40`}
+      >
+        Paid
+      </button>
+      <button
+        type="button"
+        disabled={!text || !amount}
+        onClick={() => {
+          if (!amount || !confirm(`Add a ${money(amount)} bonus for ${name}?`))
+            return;
+          onPay(-amount);
+          setText("");
+        }}
+        className={`${btn} text-muted hover:text-ink disabled:opacity-40`}
+      >
+        Add bonus
+      </button>
+    </form>
   );
 }
 
@@ -526,7 +607,7 @@ function Setup({
         <h2 className="font-semibold">People</h2>
         <ul className="mt-2 space-y-2">
           {data.people.map((p) => (
-            <li key={p.id} className="flex items-center gap-2">
+            <li key={p.id} className="flex flex-wrap items-center gap-2">
               <input
                 value={p.name}
                 onChange={(e) =>
@@ -537,14 +618,33 @@ function Setup({
                     ),
                   }))
                 }
-                className="h-10 flex-1 rounded-lg border border-line bg-paper px-3"
+                className="h-11 flex-1 rounded-lg border border-line bg-paper px-3"
                 aria-label="Name"
               />
+              <label className="flex items-center gap-2 text-sm text-muted">
+                Away until
+                <input
+                  type="date"
+                  min={today}
+                  value={isAway(p, today) ? p.awayUntil : ""}
+                  onChange={(e) =>
+                    setData((x) => ({
+                      ...x,
+                      people: x.people.map((y) =>
+                        y.id === p.id
+                          ? { ...y, awayUntil: e.target.value || undefined }
+                          : y,
+                      ),
+                    }))
+                  }
+                  className="h-11 rounded-lg border border-line bg-paper px-2 text-ink"
+                />
+              </label>
               <button
                 onClick={() =>
                   (used(p.id)
                     ? confirm(
-                        `Remove ${p.name}? Their history stays in the stats.`,
+                        `Remove ${p.name}? Anything they're still owed stays under Money.`,
                       )
                     : true) &&
                   setData((x) => ({
@@ -556,7 +656,7 @@ function Setup({
                     })),
                   }))
                 }
-                className="h-10 px-3 text-sm text-late"
+                className="h-11 px-3 text-sm text-late"
               >
                 Remove
               </button>
@@ -571,7 +671,7 @@ function Setup({
               ...x,
               people: [
                 ...x.people,
-                { id: crypto.randomUUID(), name: person.trim() },
+                { id: crypto.randomUUID(), name: person.trim(), joined: today },
               ],
             }));
             setPerson("");
@@ -582,9 +682,9 @@ function Setup({
             value={person}
             onChange={(e) => setPerson(e.target.value)}
             placeholder="Add a person"
-            className="h-10 flex-1 rounded-lg border border-line bg-paper px-3"
+            className="h-11 flex-1 rounded-lg border border-line bg-paper px-3"
           />
-          <button className="h-10 rounded-lg border border-line px-3 text-sm">
+          <button className="h-11 rounded-lg border border-line px-3 text-sm">
             Add
           </button>
         </form>
@@ -614,7 +714,12 @@ function Setup({
             c={editing}
             people={data.people}
             isNew={!data.chores.some((c) => c.id === editing.id)}
-            onSave={(c) => {
+            onSave={(edited) => {
+              // Sharing it with a different group starts the turns afresh.
+              const same =
+                [...edited.people].sort().join() ===
+                [...editing.people].sort().join();
+              const c = same ? edited : { ...edited, since: today };
               setData((x) => ({
                 ...x,
                 chores: x.chores.some((y) => y.id === c.id)
@@ -642,7 +747,7 @@ function Setup({
               >
                 <span className="font-medium">{c.name}</span>
                 <span className="block text-sm text-muted">
-                  {everyText(c.everyDays)} ·{" "}
+                  {choreText(c)} ·{" "}
                   {c.people.length
                     ? c.people
                         .map((id) => data.people.find((p) => p.id === id)?.name)
@@ -669,11 +774,11 @@ function Setup({
             }).click();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
           }}
-          className="h-9 rounded-lg border border-line px-3"
+          className="h-11 rounded-lg border border-line px-3"
         >
           Back up
         </button>
-        <label className="flex h-9 cursor-pointer items-center rounded-lg border border-line px-3">
+        <label className="flex h-11 cursor-pointer items-center rounded-lg border border-line px-3">
           Restore…
           <input
             type="file"
@@ -718,16 +823,18 @@ function ChoreForm({
 }) {
   const [x, setX] = useState(c);
   const [pay, setPay] = useState(c.pay ? (c.pay / 100).toFixed(2) : "");
+  const [error, setError] = useState("");
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (!x.name.trim()) return;
-        onSave({
-          ...x,
-          name: x.name.trim(),
-          pay: Math.round(Number(pay.replace(/[^\d.]/g, "")) * 100) || 0,
-        });
+        if (!x.name.trim()) return setError("Give the chore a name.");
+        const amount = pay.trim() ? cents(pay) : 0;
+        if (amount === null)
+          return setError("Pocket money should be an amount, like 2.50.");
+        if (x.days && !x.days.length)
+          return setError("Pick at least one day of the week.");
+        onSave({ ...x, name: x.name.trim(), pay: amount });
       }}
       className="space-y-4 rounded-2xl border border-accent bg-card p-5"
     >
@@ -745,10 +852,17 @@ function ChoreForm({
         <label className="text-sm font-medium">
           How often
           <select
-            value={x.everyDays}
-            onChange={(e) => setX({ ...x, everyDays: Number(e.target.value) })}
+            value={x.days ? "days" : x.everyDays}
+            onChange={(e) =>
+              setX(
+                e.target.value === "days"
+                  ? { ...x, days: [parse(c.created).getDay()] }
+                  : { ...x, days: undefined, everyDays: Number(e.target.value) },
+              )
+            }
             className={field}
           >
+            <option value="days">On set days…</option>
             {EVERY.map(([d, l]) => (
               <option key={d} value={d}>
                 {l}
@@ -781,6 +895,34 @@ function ChoreForm({
           />
         </label>
       </div>
+      {x.days && (
+        <fieldset>
+          <legend className="mb-2 text-sm font-medium">Which days</legend>
+          <div className="flex flex-wrap gap-2">
+            {[1, 2, 3, 4, 5, 6, 0].map((d) => {
+              const on = x.days!.includes(d);
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() =>
+                    setX({
+                      ...x,
+                      days: on
+                        ? x.days!.filter((y) => y !== d)
+                        : [...x.days!, d],
+                    })
+                  }
+                  className={`h-11 w-14 rounded-full text-sm ${on ? "bg-accent text-paper" : "border border-line"}`}
+                >
+                  {DAYS[d]}
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
+      )}
       <fieldset>
         <legend className="mb-2 text-sm font-medium">
           Shared between (none picked = everyone)
@@ -801,7 +943,7 @@ function ChoreForm({
                       : [...x.people, p.id],
                   })
                 }
-                className={`h-10 rounded-full px-4 text-sm ${on ? "bg-accent text-paper" : "border border-line"}`}
+                className={`h-11 rounded-full px-4 text-sm ${on ? "bg-accent text-paper" : "border border-line"}`}
               >
                 {p.name}
               </button>
@@ -809,6 +951,11 @@ function ChoreForm({
           })}
         </div>
       </fieldset>
+      {error && (
+        <p role="alert" className="text-sm text-late">
+          {error}
+        </p>
+      )}
       <div className="flex gap-2">
         <button className={primary}>Save</button>
         <button
@@ -862,7 +1009,7 @@ function example(today: string): Data {
   const chores = [
     c("Dishes", 1, [aroha, tama, mum, dad], 100, 20),
     c("Feed the cat", 1, [aroha, tama], 50, 2),
-    c("Bins out", 7, [aroha, tama], 200, 5),
+    { ...c("Bins out", 7, [aroha, tama], 200, 5), days: [2] },
     c("Vacuum lounge", 7, [], 300, 25),
     c("Clean bathroom", 7, [mum, dad, aroha], 500, 40),
     c("Mow lawns", 14, [dad, tama], 1000, 60),
@@ -875,7 +1022,7 @@ function example(today: string): Data {
     for (const ch of chores) {
       const due = status(ch, log, d);
       if (due.days > 0 || (i % 9 === 4 && ch.everyDays === 1)) continue;
-      const who = whoseTurn(ch, people, log)!;
+      const who = whoseTurn(ch, people, log, d)!;
       log.push({
         id: crypto.randomUUID(),
         choreId: ch.id,
